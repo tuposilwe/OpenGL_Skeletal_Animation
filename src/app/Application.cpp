@@ -1,10 +1,13 @@
 #include "app/Application.h"
 
+#include "animation/InPlaceTurn.h"
+#include "assets/AssetPaths.h"
 #include "assets/ModelLoader.h"
 
 #include <glm/gtc/matrix_transform.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <iostream>
 
 namespace skele {
@@ -13,29 +16,37 @@ namespace {
 
 constexpr int kWindowWidth = 800;
 constexpr int kWindowHeight = 600;
-constexpr const char* kWindowTitle = "OpenGL Skeletal Animation";
+constexpr const char* kWindowTitle = "Vulkan Skeletal Animation";
 
 constexpr float kFieldOfViewDegrees = 45.0f;
 constexpr float kNearPlane = 0.1f;
 constexpr float kFarPlane = 100.0f;
 
-// Used as the idle clip when the model has it; otherwise clip 0 is the default.
-constexpr int kDefaultClip = 5;
+constexpr double kFpsUpdateSeconds = 0.5;
 
 // Dragging the window stalls the loop; limit the jump that follows.
 constexpr float kMaxDeltaTime = 0.1f;
 
+// Loads a model whose turn animations leave the turning to Character.
+Model loadCharacterModel(const std::filesystem::path& path) {
+    Model model = loadModel(path);
+    const MovementClips movement = MovementClips::find(model.clips);
+    for (const int clip : {movement.turnLeft, movement.turnRight}) {
+        if (clip >= 0) makeTurnInPlace(model.clips[clip], model.skeleton, Character::kTurnSpeed);
+    }
+    return model;
+}
+
 } // namespace
 
-Application::Application(const std::filesystem::path& assetRoot, const std::filesystem::path& modelPath)
+Application::Application(const std::filesystem::path& modelPath)
     : m_window(kWindowWidth, kWindowHeight, kWindowTitle),
-      m_shader(assetRoot / "shaders/skinned.vert", assetRoot / "shaders/skinned.frag"),
-      m_model(loadModel(modelPath)),
-      m_animator(m_model.skeleton, m_model.clips) {
-    m_animator.setDefault(kDefaultClip);
-
-    glEnable(GL_DEPTH_TEST);
-    glClearColor(0.2f, 0.3f, 0.3f, 1.0f);
+      m_renderer(m_window, shaderDirectory(), fontPath()),
+      m_model(loadCharacterModel(modelPath)),
+      m_animator(m_model.skeleton, m_model.clips),
+      m_movementAnimation(MovementClips::find(m_model.clips), m_animator) {
+    m_renderer.upload(m_model.geometry);
+    m_model.geometry = {}; // the GPU has its own copy now
 
     installCallbacks();
 }
@@ -44,6 +55,7 @@ void Application::run() {
     printControls();
 
     double previousTime = glfwGetTime();
+    m_countStart = previousTime;
     while (!m_window.shouldClose()) {
         const double now = glfwGetTime();
         const float deltaTime = std::min(static_cast<float>(now - previousTime), kMaxDeltaTime);
@@ -52,6 +64,8 @@ void Application::run() {
         glfwPollEvents();
         if (m_window.isMinimized()) {
             glfwWaitEvents(); // nothing to show, so sleep until something happens
+            m_countedFrames = 0;
+            m_countStart = glfwGetTime();
             continue;
         }
         handleHeldKeys(deltaTime);
@@ -59,7 +73,7 @@ void Application::run() {
         reportAnimationChange();
 
         render();
-        m_window.swapBuffers();
+        countFrame(glfwGetTime());
     }
 }
 
@@ -78,9 +92,14 @@ void Application::onKeyPressed(int key) {
         m_animator.playOnce(key - GLFW_KEY_1);
         return;
     }
+    if (key >= GLFW_KEY_KP_1 && key <= GLFW_KEY_KP_9) {
+        m_animator.playOnce(key - GLFW_KEY_KP_1);
+        return;
+    }
 
     switch (key) {
-    case GLFW_KEY_0: m_animator.setDefault(m_animator.currentClip()); break;
+    case GLFW_KEY_0:
+    case GLFW_KEY_KP_0: m_animator.setDefault(m_animator.currentClip()); break;
     case GLFW_KEY_N: m_animator.playNext(); break;
     case GLFW_KEY_P: m_animator.playPrevious(); break;
     case GLFW_KEY_R: m_animator.returnToDefault(); break;
@@ -96,30 +115,38 @@ void Application::handleHeldKeys(float deltaTime) {
                static_cast<float>(m_window.isKeyDown(negativeKey));
     };
 
-    m_character.turn(axis(GLFW_KEY_A, GLFW_KEY_D), deltaTime);
-    m_character.walk(axis(GLFW_KEY_W, GLFW_KEY_S), deltaTime);
+    const float forward = axis(GLFW_KEY_W, GLFW_KEY_S);
+    const float left = axis(GLFW_KEY_A, GLFW_KEY_D);
+    m_character.update(forward, left, deltaTime);
+    m_movementAnimation.update(forward, left);
     m_camera.move(axis(GLFW_KEY_UP, GLFW_KEY_DOWN), axis(GLFW_KEY_RIGHT, GLFW_KEY_LEFT), deltaTime);
 }
 
 void Application::render() {
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-
     // Center the model on the character's position at a predictable size.
     glm::mat4 modelMatrix = m_character.transform();
     modelMatrix = glm::scale(modelMatrix, glm::vec3(m_model.normalizedScale()));
     modelMatrix = glm::translate(modelMatrix, -m_model.bounds.center());
 
-    m_shader.use();
-    m_shader.set("uProjection", glm::perspective(glm::radians(kFieldOfViewDegrees),
-                                                 m_window.aspectRatio(), kNearPlane, kFarPlane));
-    m_shader.set("uView", m_camera.viewMatrix());
-    m_shader.set("uModel", modelMatrix);
-    m_shader.set("uViewPos", m_camera.position());
-    m_shader.set("uBones", m_animator.boneMatrices());
+    m_renderer.draw({
+        m_camera.viewMatrix(),
+        glm::perspective(glm::radians(kFieldOfViewDegrees), m_window.aspectRatio(), kNearPlane, kFarPlane),
+        m_camera.position(),
+        modelMatrix,
+        m_animator.boneMatrices(),
+        m_fpsText,
+    });
+}
 
-    for (const Mesh& mesh : m_model.meshes) {
-        mesh.draw(m_shader);
-    }
+// Updates the average frame rate that is shown on screen.
+void Application::countFrame(double now) {
+    ++m_countedFrames;
+    const double elapsed = now - m_countStart;
+    if (elapsed < kFpsUpdateSeconds) return;
+
+    m_fpsText = std::to_string(std::lround(m_countedFrames / elapsed)) + " FPS";
+    m_countedFrames = 0;
+    m_countStart = now;
 }
 
 void Application::printControls() const {
