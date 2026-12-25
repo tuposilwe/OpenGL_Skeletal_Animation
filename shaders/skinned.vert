@@ -1,4 +1,4 @@
-#version 330 core
+#version 460
 
 layout (location = 0) in vec3 aPosition;
 layout (location = 1) in vec3 aNormal;
@@ -10,14 +10,19 @@ layout (location = 6) in vec3 aBitangent;
 
 const int MAX_BONES = 100; // must match kMaxBones in src/animation/Skeleton.h
 
-uniform mat4 uProjection;
-uniform mat4 uView;
-uniform mat4 uModel;
-uniform mat4 uBones[MAX_BONES];
+layout (set = 0, binding = 0) uniform Frame {
+    mat4 viewProjection;
+    vec4 viewPosition;
+    mat4 bones[MAX_BONES];
+} uFrame;
 
-out vec3 vWorldPos;
-out vec2 vTexCoords;
-out mat3 vTangentToWorld;
+layout (push_constant) uniform Object {
+    mat4 transform;
+} uObject;
+
+layout (location = 0) out vec3 vWorldPos;
+layout (location = 1) out vec2 vTexCoords;
+layout (location = 2) out mat3 vTangentToWorld; // uses locations 2 to 4
 
 mat4 skinMatrix()
 {
@@ -25,14 +30,14 @@ mat4 skinMatrix()
 
     mat4 skin = mat4(0.0);
     for (int i = 0; i < 4; ++i) {
-        if (aBones[i] >= 0) skin += uBones[aBones[i]] * aWeights[i];
+        if (aBones[i] >= 0) skin += uFrame.bones[aBones[i]] * aWeights[i];
     }
     return skin;
 }
 
 void main()
 {
-    mat4 world = uModel * skinMatrix();
+    mat4 world = uObject.transform * skinMatrix();
     vec4 worldPos = world * vec4(aPosition, 1.0);
 
     // Directions follow the pose too, so lighting moves with the body.
@@ -42,5 +47,5 @@ void main()
                            normalize(rotation * aNormal));
     vWorldPos = worldPos.xyz;
     vTexCoords = aTexCoords;
-    gl_Position = uProjection * uView * worldPos;
+    gl_Position = uFrame.viewProjection * worldPos;
 }
