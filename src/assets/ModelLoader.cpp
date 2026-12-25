@@ -1,5 +1,9 @@
 #include "assets/ModelLoader.h"
 
+#include "assets/AssetPaths.h"
+#include "assets/Image.h"
+#include "assets/TextureCache.h"
+
 #include <assimp/Importer.hpp>
 #include <assimp/postprocess.h>
 #include <assimp/scene.h>
@@ -8,9 +12,10 @@
 
 #include <algorithm>
 #include <cctype>
+#include <fstream>
 #include <future>
 #include <iostream>
-#include <memory>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -31,6 +36,13 @@ glm::quat toGlm(const aiQuaternion& q) { return {q.w, q.x, q.y, q.z}; }
 
 // Assimp matrices are row-major, glm's are column-major.
 glm::mat4 toGlm(const aiMatrix4x4& m) { return glm::transpose(glm::make_mat4(&m.a1)); }
+
+Transform toTransform(const aiMatrix4x4& matrix) {
+    aiVector3D scale, position;
+    aiQuaternion rotation;
+    matrix.Decompose(scale, rotation, position);
+    return {toGlm(position), toGlm(rotation), toGlm(scale)};
+}
 
 // "folder\Skin_Diffuse.PNG" -> "skin_diffuse"; FBX files may use either separator.
 std::string textureKey(const std::string& path) {
@@ -53,11 +65,11 @@ std::string clipName(const aiAnimation& animation, unsigned int index) {
 // Converts one imported scene into a Model.
 class SceneConverter {
 public:
-    SceneConverter(const aiScene& scene, fs::path directory)
-        : m_scene(scene), m_directory(std::move(directory)) {}
+    SceneConverter(const aiScene& scene, fs::path directory, TextureCache& textureCache)
+        : m_scene(scene), m_directory(std::move(directory)), m_textureCache(textureCache) {}
 
     Model convert() {
-        loadTextures();
+        loadImages();
         addNode(*m_scene.mRootNode, -1);
         addMeshes(*m_scene.mRootNode);
         for (unsigned int i = 0; i < m_scene.mNumAnimations; ++i) {
@@ -72,7 +84,7 @@ private:
         SkeletonNode converted;
         converted.name = node.mName.C_Str();
         converted.parent = parent;
-        converted.localTransform = toGlm(node.mTransformation);
+        converted.localTransform = toTransform(node.mTransformation);
         m_nodeByName.emplace(converted.name, index);
         m_model.skeleton.nodes.push_back(std::move(converted));
 
@@ -91,18 +103,19 @@ private:
     }
 
     void addMesh(const aiMesh& mesh) {
-        std::vector<Vertex> vertices = convertVertices(mesh);
-        applyBoneWeights(mesh, vertices);
+        MeshData converted;
+        converted.vertices = convertVertices(mesh);
+        applyBoneWeights(mesh, converted.vertices);
+        converted.material = convertMaterial(*m_scene.mMaterials[mesh.mMaterialIndex]);
 
-        std::vector<GLuint> indices;
-        indices.reserve(mesh.mNumFaces * 3);
+        converted.indices.reserve(mesh.mNumFaces * 3);
         for (unsigned int i = 0; i < mesh.mNumFaces; ++i) {
             const aiFace& face = mesh.mFaces[i];
             if (face.mNumIndices != 3) continue; // stray points and lines
-            indices.insert(indices.end(), face.mIndices, face.mIndices + 3);
+            converted.indices.insert(converted.indices.end(), face.mIndices, face.mIndices + 3);
         }
 
-        m_model.meshes.emplace_back(vertices, indices, convertMaterial(*m_scene.mMaterials[mesh.mMaterialIndex]));
+        m_model.geometry.meshes.push_back(std::move(converted));
     }
 
     std::vector<Vertex> convertVertices(const aiMesh& mesh) {
@@ -170,58 +183,57 @@ private:
         return material.GetTexture(type, 0, &path) == AI_SUCCESS ? path.C_Str() : "";
     }
 
-    // Decoding dominates loading time, so it runs on all cores. Uploads stay on
-    // this thread, which owns the OpenGL context. Working in batches limits both
-    // the number of threads and the decoded pixels held in memory.
-    void loadTextures() {
+    // Decoding and compressing are slow, so they run on all cores, in batches
+    // that limit the number of threads.
+    void loadImages() {
+        std::vector<std::string> paths;
         for (unsigned int i = 0; i < m_scene.mNumMaterials; ++i) {
             for (const aiTextureType type : {aiTextureType_DIFFUSE, aiTextureType_NORMALS, aiTextureType_HEIGHT,
                                              aiTextureType_SPECULAR}) {
                 const std::string path = texturePath(*m_scene.mMaterials[i], type);
-                if (!path.empty()) m_textures.emplace(path, nullptr);
+                if (!path.empty() && m_imageByPath.emplace(path, -1).second) paths.push_back(path);
             }
         }
 
         const std::size_t batchSize = std::max(1u, std::thread::hardware_concurrency());
-        for (auto next = m_textures.begin(); next != m_textures.end();) {
-            std::vector<std::pair<std::shared_ptr<Texture>*, std::future<Image>>> batch;
-            for (; next != m_textures.end() && batch.size() < batchSize; ++next) {
-                const std::string& path = next->first;
-                const aiTexture* embedded = findEmbeddedTexture(path);
-                if (embedded && embedded->mHeight > 0) {
-                    // Stored as raw pixels, nothing to decode.
-                    next->second = std::make_shared<Texture>(static_cast<int>(embedded->mWidth),
-                                                             static_cast<int>(embedded->mHeight), GL_BGRA,
-                                                             embedded->pcData);
+        auto& images = m_model.geometry.images;
+        for (std::size_t first = 0; first < paths.size(); first += batchSize) {
+            const std::size_t last = std::min(first + batchSize, paths.size());
+
+            std::vector<std::future<CompressedImage>> batch;
+            for (std::size_t i = first; i < last; ++i) {
+                batch.push_back(std::async(std::launch::async, [this, &path = paths[i]] { return loadImage(path); }));
+            }
+            for (std::size_t i = first; i < last; ++i) {
+                CompressedImage image = batch[i - first].get();
+                if (!image) {
+                    std::cerr << "Warning: cannot load texture " << paths[i] << '\n';
                     continue;
                 }
-                batch.emplace_back(&next->second, std::async(std::launch::async, [this, embedded, &path] {
-                    return embedded ? decodeEmbedded(*embedded) : loadExternal(path);
-                }));
+                m_imageByPath[paths[i]] = static_cast<int>(images.size());
+                images.push_back(std::move(image));
             }
-            for (auto& [texture, pending] : batch) {
-                if (const Image image = pending.get()) *texture = std::make_shared<Texture>(image);
-            }
-        }
-
-        for (const auto& [path, texture] : m_textures) {
-            if (!texture) std::cerr << "Warning: cannot load texture " << path << '\n';
         }
     }
 
     Material convertMaterial(const aiMaterial& source) const {
         Material material;
-        material.diffuse = findTexture(source, aiTextureType_DIFFUSE);
-        material.normal = findTexture(source, aiTextureType_NORMALS);
+        material.diffuse = findImage(source, aiTextureType_DIFFUSE);
+        material.normal = findImage(source, aiTextureType_NORMALS);
         // Some exporters store normal maps in the height slot.
-        if (!material.normal) material.normal = findTexture(source, aiTextureType_HEIGHT);
-        material.specular = findTexture(source, aiTextureType_SPECULAR);
+        if (material.normal < 0) material.normal = findImage(source, aiTextureType_HEIGHT);
+        material.specular = findImage(source, aiTextureType_SPECULAR);
         return material;
     }
 
-    std::shared_ptr<Texture> findTexture(const aiMaterial& material, aiTextureType type) const {
-        const auto found = m_textures.find(texturePath(material, type));
-        return found == m_textures.end() ? nullptr : found->second;
+    int findImage(const aiMaterial& material, aiTextureType type) const {
+        const auto found = m_imageByPath.find(texturePath(material, type));
+        return found == m_imageByPath.end() ? -1 : found->second;
+    }
+
+    CompressedImage loadImage(const std::string& path) const {
+        const aiTexture* embedded = findEmbeddedTexture(path);
+        return embedded ? loadEmbedded(*embedded) : loadExternal(path);
     }
 
     const aiTexture* findEmbeddedTexture(const std::string& name) const {
@@ -235,12 +247,24 @@ private:
         return nullptr;
     }
 
-    // For encoded files (PNG, JPEG...), mWidth is the size in bytes.
-    static Image decodeEmbedded(const aiTexture& texture) {
-        return Image::fromEncodedMemory(reinterpret_cast<const unsigned char*>(texture.pcData), texture.mWidth);
+    CompressedImage loadEmbedded(const aiTexture& texture) const {
+        // A height of 0 means an encoded file (PNG, JPEG...) of mWidth bytes.
+        if (texture.mHeight == 0) {
+            return m_textureCache.load({reinterpret_cast<const unsigned char*>(texture.pcData), texture.mWidth});
+        }
+
+        const std::size_t pixelCount = static_cast<std::size_t>(texture.mWidth) * texture.mHeight;
+        std::vector<unsigned char> rgba;
+        rgba.reserve(pixelCount * Image::kBytesPerPixel);
+        for (std::size_t i = 0; i < pixelCount; ++i) {
+            const aiTexel& texel = texture.pcData[i];
+            rgba.insert(rgba.end(), {texel.r, texel.g, texel.b, texel.a});
+        }
+        return compress(
+            Image::fromPixels(static_cast<int>(texture.mWidth), static_cast<int>(texture.mHeight), rgba.data()));
     }
 
-    Image loadExternal(std::string name) const {
+    CompressedImage loadExternal(std::string name) const {
         std::replace(name.begin(), name.end(), '\\', '/');
         const fs::path path(name);
         const fs::path candidates[] = {
@@ -249,7 +273,11 @@ private:
             m_directory / ".." / "textures" / path.filename(),
         };
         for (const fs::path& candidate : candidates) {
-            if (Image image = Image::fromFile(candidate)) return image;
+            std::ifstream file(candidate, std::ios::binary);
+            const std::vector<unsigned char> contents((std::istreambuf_iterator<char>(file)),
+                                                      std::istreambuf_iterator<char>());
+            if (contents.empty()) continue;
+            if (CompressedImage image = m_textureCache.load(contents)) return image;
         }
         return {};
     }
@@ -293,9 +321,10 @@ private:
 
     const aiScene& m_scene;
     fs::path m_directory;
+    TextureCache& m_textureCache;
     Model m_model;
     std::unordered_map<std::string, int> m_nodeByName;
-    std::unordered_map<std::string, std::shared_ptr<Texture>> m_textures;
+    std::unordered_map<std::string, int> m_imageByPath; // -1 if it could not be loaded
 };
 
 } // namespace
@@ -320,8 +349,13 @@ Model loadModel(const fs::path& path) {
         throw std::runtime_error("Model " + path.string() + " contains no meshes");
     }
 
-    Model model = SceneConverter(*scene, path.parent_path()).convert();
-    std::cout << "Loaded " << model.meshes.size() << " meshes, " << model.skeleton.boneOffsets.size()
+    TextureCache textureCache(textureCacheDirectory());
+    Model model = SceneConverter(*scene, path.parent_path(), textureCache).convert();
+    if (textureCache.compressedCount() > 0) {
+        std::cout << "Compressed " << textureCache.compressedCount() << " textures for faster loading next time"
+                  << std::endl;
+    }
+    std::cout << "Loaded " << model.geometry.meshes.size() << " meshes, " << model.skeleton.boneOffsets.size()
               << " bones and " << model.clips.size() << " animations" << std::endl;
     return model;
 }

@@ -6,8 +6,8 @@
 
 namespace skele {
 
-// Imports a model and uploads its meshes and textures, so an OpenGL context
-// must be current. Throws std::runtime_error if the file cannot be used.
+// Imports a model into main memory. Throws std::runtime_error if the file cannot
+// be used.
 Model loadModel(const std::filesystem::path& path);
 
 } // namespace skele

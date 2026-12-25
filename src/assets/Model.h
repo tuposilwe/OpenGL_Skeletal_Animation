@@ -2,7 +2,7 @@
 
 #include "animation/AnimationClip.h"
 #include "animation/Skeleton.h"
-#include "graphics/Mesh.h"
+#include "assets/Geometry.h"
 
 #include <glm/glm.hpp>
 
@@ -25,7 +25,7 @@ struct Bounds {
 
 // Everything loaded from one model file.
 struct Model {
-    std::vector<Mesh> meshes;
+    Geometry geometry;
     Skeleton skeleton;
     std::vector<AnimationClip> clips;
     Bounds bounds; // of the unposed vertices
