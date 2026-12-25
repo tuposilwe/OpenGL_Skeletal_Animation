@@ -1,5 +1,7 @@
 #pragma once
 
+#include "animation/Transform.h"
+
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
 
@@ -21,7 +23,7 @@ struct AnimationChannel {
     std::vector<Keyframe<glm::vec3>> scales;
 
     // Local transform at a time in ticks; holds the first / last key outside their range.
-    glm::mat4 sample(float time) const;
+    Transform sample(float time) const;
 };
 
 struct AnimationClip {

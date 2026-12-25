@@ -1,5 +1,7 @@
 #pragma once
 
+#include "animation/Transform.h"
+
 #include <glm/glm.hpp>
 
 #include <string>
@@ -14,7 +16,7 @@ struct SkeletonNode {
     std::string name;
     int parent = -1;                // index into Skeleton::nodes, -1 for the root
     int bone = -1;                  // index into Skeleton::boneOffsets, -1 if no vertex uses it
-    glm::mat4 localTransform{1.0f}; // used when a clip does not animate the node
+    Transform localTransform; // used when a clip does not animate the node
 };
 
 struct Skeleton {

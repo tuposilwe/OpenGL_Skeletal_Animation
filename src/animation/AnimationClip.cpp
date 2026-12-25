@@ -22,21 +22,14 @@ T sampleKeys(const std::vector<Keyframe<T>>& keys, float time, const T& fallback
 
 } // namespace
 
-glm::mat4 AnimationChannel::sample(float time) const {
+Transform AnimationChannel::sample(float time) const {
     const auto lerp = [](const glm::vec3& a, const glm::vec3& b, float t) { return glm::mix(a, b, t); };
     const auto slerp = [](const glm::quat& a, const glm::quat& b, float t) { return glm::slerp(a, b, t); };
 
-    const glm::vec3 position = sampleKeys(positions, time, glm::vec3(0.0f), lerp);
-    const glm::quat rotation = sampleKeys(rotations, time, glm::quat(1.0f, 0.0f, 0.0f, 0.0f), slerp);
-    const glm::vec3 scale = sampleKeys(scales, time, glm::vec3(1.0f), lerp);
-
-    // Same as translate * rotate * scale, without the two matrix products.
-    glm::mat4 transform = glm::mat4_cast(glm::normalize(rotation));
-    transform[0] *= scale.x;
-    transform[1] *= scale.y;
-    transform[2] *= scale.z;
-    transform[3] = glm::vec4(position, 1.0f);
-    return transform;
+    const Transform identity;
+    return {sampleKeys(positions, time, identity.position, lerp),
+            glm::normalize(sampleKeys(rotations, time, identity.rotation, slerp)),
+            sampleKeys(scales, time, identity.scale, lerp)};
 }
 
 } // namespace skele

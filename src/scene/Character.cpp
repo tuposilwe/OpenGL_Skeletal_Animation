@@ -8,18 +8,18 @@ namespace skele {
 
 namespace {
 
-constexpr float kWalkSpeed = 3.0f;  // units per second
-constexpr float kTurnSpeed = 60.0f; // degrees per second
+constexpr float kWalkSpeed = 3.0f;     // units per second
+constexpr float kTurnResponse = 12.0f; // higher reaches the full turn speed sooner
 
 } // namespace
 
-void Character::walk(float forward, float deltaTime) {
+void Character::update(float forward, float left, float deltaTime) {
+    // Ease in and out of turning; exp() makes it independent of the frame rate.
+    m_turnSpeed += (left * kTurnSpeed - m_turnSpeed) * (1.0f - std::exp(-kTurnResponse * deltaTime));
+    m_headingDegrees = std::fmod(m_headingDegrees + m_turnSpeed * deltaTime, 360.0f);
+
     const float heading = glm::radians(m_headingDegrees);
     m_position += glm::vec3(std::sin(heading), 0.0f, std::cos(heading)) * forward * kWalkSpeed * deltaTime;
-}
-
-void Character::turn(float left, float deltaTime) {
-    m_headingDegrees = std::fmod(m_headingDegrees + left * kTurnSpeed * deltaTime, 360.0f);
 }
 
 glm::mat4 Character::transform() const {
