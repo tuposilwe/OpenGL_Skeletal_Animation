@@ -1,0 +1,24 @@
+{
+    "configurations": [
+        {
+            "name": "Win32",
+            "compileCommands": "${workspaceFolder}/build/compile_commands.json",
+            "includePath": [
+                "${workspaceFolder}/src",
+                "${workspaceFolder}/third_party/stb",
+                "${workspaceFolder}/build/_deps/assimp-src/include",
+                "${workspaceFolder}/build/_deps/assimp-build/include",
+                "${workspaceFolder}/build/_deps/vk_bootstrap-src/src",
+                "${env:VULKAN_SDK}/Include",
+                "C:/GL/glfw-3.4.bin.WIN64/include"
+            ],
+            "defines": [
+                "GLM_FORCE_DEPTH_ZERO_TO_ONE"
+            ],
+            "compilerPath": "${env:USERPROFILE}/scoop/apps/mingw/current/bin/g++.exe",
+            "cppStandard": "c++20",
+            "intelliSenseMode": "windows-gcc-x64"
+        }
+    ],
+    "version": 4
+}
