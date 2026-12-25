@@ -365,3 +365,5 @@ FodyWeavers.xsd
 
 #models
 models
+# CMake build directory
+/build/
